@@ -113,7 +113,7 @@ This is the **correct** way to integrate. Do **not** use advanced event handlers
 The entire security model hinges on this value.
 *   If the script exits with code `2`, hMailServer **immediately deletes/quarantines** the email (based on your settings).
 *   If the script exits with any other code (typically `0`), hMailServer assumes the message is clean and proceeds with delivery.
-*   The scripts in this repository are hardcoded to return `2` only when the antivirus engine definitively reports a threat. All other outcomes (clean, scan error, file not found) result in exit code `0` to prevent false positives from blocking legitimate mail.
+*   The scripts in this repository are hardcoded to return `2` only when the antivirus engine definitively reports a threat. Every other outcome exits with a code other than `2` and therefore cannot quarantine mail: `WinDefAntiVirus.ps1` exits `0` for a clean file and `1` when the scan failed or its result is ambiguous (fail-open), while `KavAntiVirus.ps1` exits `0` for clean and `1` for a threat reported by `avp.com` (see 6.1). Because hMailServer compares one code only, the pattern that mutes false positives is "exactly one code means infected".
 
 ## 6. Antivirus Engine Workflows & Logic
 
@@ -154,34 +154,38 @@ This script uses Microsoft's native `MpCmdRun.exe` utility.
 
 **Workflow:**
 1.  **Trigger:** hMailServer launches the script with the temporary email file path.
-2.  **Validation & Prep:** Validates the file path, locates `MpCmdRun.exe` (auto-detects the latest platform version), and creates a temporary copy of the email.
-3.  **Scan Execution:** Executes: `MpCmdRun.exe -Scan -ScanType 3 -File <tempfile>`.
-4.  **Exit Code Analysis:** It captures the exit code from `MpCmdRun.exe`.
-    *   **Exit Code `0`**: Scan completed. Could be clean, or could be infected! Defender often returns `0` even on detection. Therefore, this script **must also parse the output**.
-    *   **Exit Code `2`**: Defender explicitly reports "Threat detected". The script exits with code **`2`**.
-    *   **Any other exit code**: An error occurred (e.g., scan failed). The script logs and exits with `0` (fail-open).
-5.  **Output Parsing (Fallback):** If exit code is `0`, the script scans the console output for strings like `"Threat detected"` or `"DETECTION"`. If found, it overrides the decision and exits with code **`2`**.
-6.  **Cleanup:** The temporary email copy is deleted.
+2.  **Validation & Prep:** Validates the file path and locates `MpCmdRun.exe` at `$env:ProgramFiles\Windows Defender\MpCmdRun.exe`. The script scans the path hMailServer passes and does not copy the file.
+3.  **Scan Execution:** Executes: `MpCmdRun.exe -Scan -ScanType 3 -File <path> -DisableRemediation`, capturing stdout and stderr.
+4.  **Exit Code and Output Analysis:** the verdict combines both signals, because neither alone is reliable.
+    *   **Exit Code `0` + no detection text**: the file is clean, the script exits with code `0`.
+    *   **Exit Code `0` + detection text**: Defender sometimes detects and still returns `0`. The output parsing below overrides the exit code and the script exits with code **`2`**.
+    *   **Exit Code `2` + detection text** (`"Threat detected"`, `"found Threat information"`, `"DETECTION"`): the file is infected, the script exits with code **`2`**.
+    *   **Exit Code `2` + no detection text**: Defender also uses `2` for a scan that could not run (a locked or unreadable file, or "Product/Feature disabled" with `hr = 0x80004005`). This is **not** a detection. The script retries the scan up to 3 times, 2 seconds apart; if every attempt stays ambiguous it logs an error and exits with code `1` (fail-open: hMailServer treats anything but `2` as not infected).
+    *   **Any other exit code**: a scan error; the script logs it and exits with code `1` (fail-open).
+5.  **Output Parsing (Fallback):** the scanner output is searched for the detection strings above on every attempt, not only when the exit code is `0`.
+6.  **Cleanup:** the temporary stdout/stderr files are deleted after each attempt. Log write failures are ignored so they cannot change the verdict.
 
 **Logic Flow:**
 ```mermaid
 graph TD
     Start([Script Start: WinDefAntiVirus.ps1]) --> Param[Receive Email File Path];
     Param --> ValidateFile{File Exists?};
-    ValidateFile -- No --> Exit0[Exit with Code 0];
+    ValidateFile -- No --> Exit1[Exit with Code 1: fail-open];
     ValidateFile -- Yes --> FindScanner{Find MpCmdRun.exe?};
-    FindScanner -- No --> LogError[Log Error] --> Exit0;
-    FindScanner -- Yes --> CopyEmail[Copy email to Temp];
-    CopyEmail --> RunScan[Execute MpCmdRun.exe -Scan -File tempFile];
+    FindScanner -- No --> LogError[Log Error] --> Exit1;
+    FindScanner -- Yes --> RunScan[Execute MpCmdRun.exe -Scan -File path];
     RunScan --> CaptureCode[Capture Exit Code & Output];
-    CaptureCode --> CodeCheck{Exit Code == 2?};
-    CodeCheck -- Yes --> Exit2[Exit with Code 2: INFECTED];
-    CodeCheck -- No --> OutputCheck{Output contains 'Threat detected'?};
-    OutputCheck -- Yes --> Exit2;
-    OutputCheck -- No --> Exit0;
-    
+    CaptureCode --> ThreatText{Output contains detection text?};
+    ThreatText -- Yes --> Exit2[Exit with Code 2: INFECTED];
+    ThreatText -- No --> CodeCheck{Exit Code == 0?};
+    CodeCheck -- Yes --> Exit0[Exit with Code 0: CLEAN];
+    CodeCheck -- No --> Retry{Exit Code == 2 and attempts left?};
+    Retry -- Yes --> RunScan;
+    Retry -- No --> Exit1;
+
     style Exit2 fill:#ffcccc,stroke:#f00,stroke-width:2px
     style Exit0 fill:#ccffcc,stroke:#0f0,stroke-width:2px
+    style Exit1 fill:#fff3cc,stroke:#cc9900,stroke-width:2px
 ```
 
 ## 7. 🛡️ Critical: Antivirus Exclusions
@@ -189,8 +193,10 @@ graph TD
 To prevent recursive scanning, file locking conflicts, and severe performance degradation, you **MUST** configure your main antivirus (Kaspersky or Defender itself) to exclude the following hMailServer directories:
 
 *   `C:\Program Files (x86)\hMailServer\Data\` (The message store)
-*   `C:\Program Files (x86)\hMailServer\Temp\` (Where the script creates temporary scan copies)
-*   `C:\Program Files (x86)\hMailServer\Logs\` (If you enable script logging)
+*   `C:\Program Files (x86)\hMailServer\Temp\` (Where hMailServer keeps the message file the scanner is given)
+*   `%TEMP%` (`WinDef_stdout.tmp`, `WinDef_stderr.tmp`, `KavScanReports\`, `Kav_stdout.tmp`, `Kav_stderr.tmp` - the scanner output files the scripts create and delete)
+*   `C:\hMailServer\Logs\` (The path both scripts actually write their logs to)
+*   `C:\Program Files (x86)\hMailServer\Logs\` (Only if you changed `$LogFile` to this path)
 *   The script directory itself, e.g., `C:\Program Files (x86)\hMailServer\Scripts\`
 
 **Why?** Without these exclusions, the real-time antivirus monitor might try to scan the email file *at the same time* your script is asking the command-line scanner to scan it, leading to hangs, double-scanning, or access denied errors.
@@ -205,6 +211,8 @@ To prevent recursive scanning, file locking conflicts, and severe performance de
 | | Script logic failing to map AV exit code. | Manually run the script from an elevated prompt with a test file to see its output and exit code. | Verify script's AV exit code mapping logic. |
 | **All emails are blocked** | False positive from AV engine. | Check antivirus logs for detection. | Add file/type exclusions in the AV engine. |
 | | Script always returns `2`. | Test script manually. | Check for hardcoded return values in script. |
+| **Clean mail is quarantined by the Defender script** | `MpCmdRun.exe` returns exit code `2` for a scan that never ran (Defender feature disabled, file locked or unreadable, `hr = 0x80004005`), not for a detection. | Look for `returned 2 without a detection marker` and `Scan ERROR` in `C:\hMailServer\Logs\WinDefAntiVirus.log`; check `%TEMP%\MpCmdRun.log` for the scanner's own reason. | The script already retries an ambiguous exit code 3 times and then fails open (exit `1`), so the mail is not quarantined; fix the scanner-side cause (feature state, file lock, exclusions) instead of raising `$ScanAttempts` blindly. |
+| **Defender detects a threat but the mail is delivered** | Detection text did not match the script's patterns, or the scan failed before detection. | The log line must be `Scan INFECTED`; `Scan CLEAN` with a known-bad test file means the output text was not recognised. | Add the exact string your Defender build prints to `$ThreatPatterns` in `WinDefAntiVirus.ps1`; verify with EICAR. |
 | **"Access Denied" in hMailServer logs** | Service account lacks permissions. | Run Process Monitor (ProcMon) to see which access is denied (`pwsh.exe`, script file, temp folder). | Grant the service account `Read & Execute` rights on the script folder and `pwsh.exe`. |
 | **Script runs but scan never happens** | Antivirus CLI tool not found. | Check script logs (if enabled) or run script manually. | Verify `avp.com` or `MpCmdRun.exe` path. Update script's auto-detection logic or hardcode the path. |
 | **hMailServer hangs or slows down** | Antivirus exclusions not set. | Check for high CPU usage from real-time AV scanning of the `Data` folder. | Configure exclusions as per [Section 7](#7-critical-antivirus-exclusions). |

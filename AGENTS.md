@@ -4,7 +4,7 @@ Agent-facing guide: how to install the two external-virus scripts, wire them int
 test them with EICAR, and report problems responsibly.
 Human documentation: [README.md](README.md). The repository has no `docs/` directory.
 
-> Verified against repository state on 2026-10-22 (commit b327bbe). Version covered: 1.1.0, taken
+> Verified against repository state on 2026-11-07. Version covered: 1.1.0, taken
 > from the README badge and statement and from the `WinDefAntiVirus.ps1` header, which says
 > `Version: 1.1.0`. The `KavAntiVirus.ps1` header still says `Version: 1.0.0` (see section 8).
 
@@ -79,7 +79,13 @@ $errs = $null
 $errs.Count
 ```
 
-Expected `0`; both scripts in this repository parse with zero errors (checked 2026-10-22).
+Expected `0`; both scripts in this repository parse with zero errors (checked 2026-11-07).
+The Defender verdict logic has unit tests:
+```powershell
+Import-Module Pester -RequiredVersion 5.7.1
+Invoke-Pester -Path .\tests -Output Detailed
+```
+Expected: 10 passed, 0 failed.
 
 ## 4. Configure
 
@@ -142,9 +148,15 @@ directory the scripts actually use, `C:\hMailServer\Logs\`. README lists
 | Script | 0 | Infected | Error |
 |---|---|---|---|
 | `KavAntiVirus.ps1` | Clean (`avp.com` exit 0) | `1` (`avp.com` exit 1 or 2) | `2`: missing/invalid path, `avp.com` not found, any other `avp.com` code, exception |
-| `WinDefAntiVirus.ps1` | Clean (`MpCmdRun.exe` exit 0) | `2` (`MpCmdRun.exe` exit 2) | `1`: missing/invalid path, `MpCmdRun.exe` not found, any other code |
+| `WinDefAntiVirus.ps1` | Clean: `MpCmdRun.exe` exit 0 and no detection text in stdout/stderr | `2`: detection text present, whatever the exit code (also covers Defender detecting with exit 0) | `1`: missing/invalid path, `MpCmdRun.exe` not found, any other code, or exit code 2 without detection text after 3 attempts |
 
-There is no stdout contract to parse; the exit code and the log file are the only signals.
+For `WinDefAntiVirus.ps1` the exit code alone is not the verdict: exit 0 can carry a detection and
+exit 2 can mean "the scan could not run" (`Product/Feature disabled`, locked file,
+`hr = 0x80004005`). The script therefore parses the scanner output for `Threat detected`,
+`Threat information`, `found Threat` and `DETECTION`; an ambiguous exit 2 is retried
+(`$ScanAttempts`, default 3, `$RetryDelaySec`, default 2) and then fails open with exit 1 rather
+than reporting a clean file as infected. stdout/stderr are temporary files under `%TEMP%` that the
+script deletes after each attempt; the log file is the durable signal.
 
 ## 6. Safety and rollback
 
@@ -173,20 +185,23 @@ There is no stdout contract to parse; the exit code and the log file are the onl
 | Mail flow slows or hangs during scans | Exclusions missing; the scripts have no scan timeout | Apply exclusions (section 4.3); do not expect a timeout setting in code |
 | "Access Denied" in hMailServer logs | Service account lacks Read & Execute on the script folder or `pwsh.exe` | `icacls` grant from section 3.2 |
 | Scan never starts | External anti-virus disabled, or command line wrong, or `"%FILE%"` unquoted | Check section 4.2 exactly |
-| Defender reports a threat but mail is delivered | Only `MpCmdRun.exe` exit code 2 is honoured; the README's output-parsing fallback does not exist in the source | Rely on exit code; re-test with EICAR |
+| Defender reports a threat but mail is delivered | The detection text does not match `$ThreatPatterns`, or the scan failed before detection | Read the log: it must say `Scan INFECTED`; if it says `Scan CLEAN`, add the exact scanner string to `$ThreatPatterns` and re-test with EICAR |
+| A clean file is quarantined (exit 2) | `MpCmdRun.exe` uses exit 2 for a scan that could not run (feature disabled, locked file, `hr = 0x80004005`) | The script retries an ambiguous exit 2 (`$ScanAttempts`, default 3) and then fails open with exit 1; find the scanner-side cause in `%TEMP%\MpCmdRun.log` instead of raising the retry count blindly |
 
 ## 8. Limits
 
 - No releases, tags, installer, configuration file, command-line switches, help output, dry-run
-  mode or tests/CI in the repository. Only `README.md`, two `.ps1` scripts and `LICENSE` exist.
+  mode or CI in the repository. The tree is `README.md`, `AGENTS.md`, two `.ps1` scripts,
+  `LICENSE` and `tests/WinDefAntiVirus.Tests.ps1` (Pester 5.1+, run with
+  `Invoke-Pester -Path .\tests`); Kaspersky has no test yet.
 - Version is not consistent: README says 1.1.0, `WinDefAntiVirus.ps1` says 1.1.0, but
   `KavAntiVirus.ps1` says 1.0.0. The Kaspersky header is also self-contradictory: line 12 says
   `Infected = 2, Error = 1`, while its `.OUTPUTS` block and the code use infected = 1, error = 2.
-- README section 6 claims both scripts copy the message to a temporary file before scanning and
-  that the Defender script parses output for `"Threat detected"`. The source does neither: it
-  scans the path hMailServer passed and switches on the process exit code only.
-- README section 5.2 claims all non-infected outcomes return `0`; the source returns `1`/`2` for
-  errors (see section 5), which matters because hMailServer compares one code only.
+- README section 6 now matches the Defender script (output parsing, retries on an ambiguous
+  exit 2, fail-open with exit 1). The Kaspersky section still claims the script copies the message
+  to a temporary file; `KavAntiVirus.ps1` writes a scan report under `%TEMP%` instead.
+- README section 5.2 describes the real exit codes: `0` clean, `1` error/unscanned (fail-open),
+  `2` infected. Only `2` may be configured as hMailServer's "return code for infected".
 - No scan timeout is implemented, although README section 8.1 says to increase "the script's
   internal timeout value (if implemented)".
 - Kaspersky auto-detection covers the enumerated 21.0/21.3 product paths and the registry keys
@@ -200,11 +215,15 @@ There is no stdout contract to parse; the exit code and the log file are the onl
   exclusions section 7, troubleshooting section 8, EICAR test.
 - `KavAntiVirus.ps1` — Kaspersky arguments, exit-code mapping, log path, report directory,
   auto-detection paths and registry keys.
-- `WinDefAntiVirus.ps1` — `MpCmdRun.exe` path and arguments, exit-code mapping, log path.
+- `WinDefAntiVirus.ps1` — `MpCmdRun.exe` path and arguments, `$ScanAttempts`/`$RetryDelaySec`/`$ThreatPatterns`, verdict functions (`Test-ThreatReportedInOutput`, `Get-ScanVerdict`), log path.
+- `tests/WinDefAntiVirus.Tests.ps1` — the tested verdict matrix, including the measured
+  "exit code 2 without detection text" case.
 - `LICENSE` — PolyForm Noncommercial License 1.0.0.
 - This repository was verified by reading its source on Windows 11 with PowerShell 7.6.6 and by
   parsing both scripts (zero errors). hMailServer, Kaspersky and `MpCmdRun.exe` were not installed
-  on that machine, so no scan, EICAR test or hMailServer configuration was executed.
+  on that machine. A real `MpCmdRun.exe` run there returned exit code 2 with `hr = 0x80004005`
+  on a clean file, which is the defect fixed on 2026-11-07; the infected path was not exercised
+  with malware because EICAR was not written to disk on that host.
 
 ---
 
